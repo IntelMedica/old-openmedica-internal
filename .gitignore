@@ -1,0 +1,32 @@
+# Dependencies
+node_modules/
+.venv/
+__pycache__/
+*.pyc
+
+# Build artifacts
+.next/
+out/
+dist/
+.wrangler/
+
+# IDE/tools
+.pytest_cache/
+.ruff_cache/
+.internal/
+
+# Secrets
+.env
+.env.local
+*.secret
+*.key
+*.pem
+
+# Orchestration (symlinked, not committed)
+CLAUDE.local.md
+
+# Nested repos (managed separately)
+open-medical-skills/
+
+# Planning (local only)
+.planning/
