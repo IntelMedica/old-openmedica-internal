@@ -7,6 +7,12 @@ Open medical AI research platform for physicians, researchers, and healthcare. T
 
 **Core Value:** Physicians and researchers can access clinical evidence, drug information, and medical terminology through AI agents that inform without prescribing.
 
+### Sub-Projects
+
+| Project | Path | Stack | Status |
+|---------|------|-------|--------|
+| Open Medical Skills | `open-medical-skills/` | Astro 5, React 19, CF Pages | Active, 49 skills |
+
 ### Constraints
 
 - **Tech stack:** Next.js + React + TailwindCSS (website), Python + FastAPI (backend)
