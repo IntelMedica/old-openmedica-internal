@@ -31,3 +31,6 @@ open-medical-skills/
 # Planning (local only)
 .planning/
 website/
+
+# per-project Obsidian docs symlink at repo root (machine-specific, never committed)
+/docs
