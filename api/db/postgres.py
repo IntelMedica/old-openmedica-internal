@@ -1,4 +1,5 @@
 import asyncpg
+import os
 from typing import Optional
 
 _pool: Optional[asyncpg.Pool] = None
@@ -14,7 +15,7 @@ async def init_postgres(dsn: str = None) -> asyncpg.Pool:
         host="100.120.120.20",
         port=5432,
         user="postgres",
-        password="postgres",
+        password=os.environ.get("POSTGRES_PASSWORD", ""),
         database="openmedica",
         min_size=2,
         max_size=10,
