@@ -1,0 +1,303 @@
+name: central-policy-sync
+
+# central-policy-sync (CEO 2026-11-19): each repo root carries
+# central-command/policies-procedures/ = the pull of central-command DEV's
+# policies-procedures folder (policy DATA, not an agent file). This hourly job
+# refreshes it and commits ONLY when content differs. It NEVER runs on
+# pull_request and never checks out untrusted code before using the PAT.
+# CENTRAL_COMMAND_READ_PAT is a READ-ONLY PAT for gitjfmd/central-command; it is
+# named here and never echoed. Canonical doc:
+# policies-procedures/operations/procedures/CENTRAL-POLICY-SYNC.md
+#
+# The mirror lands on a DEDICATED mirror branch and merges through a pull
+# request. It NEVER pushes to the default branch: every target repo protects
+# its default branch (GH006 "Protected branch update failed for
+# refs/heads/main"), so a direct push can never satisfy the required status
+# checks — measured on this repo, run 46410503861 (2026-11-30). Instead: push
+# the mirror branch -> open (or reuse) the PR. A HUMAN — the CEO — reviews and
+# merges. Auto-merge is NEVER enabled here: the mirror is policy DATA and the
+# merge decision stays with the CEO.
+
+on:
+  schedule:
+    - cron: "17 * * * *" # hourly at :17 UTC, off the :00/:30 marks
+  workflow_dispatch: {}
+
+permissions:
+  contents: write       # push the mirror branch
+  pull-requests: write  # open and refresh the pull request
+
+concurrency:
+  group: central-policy-sync
+  cancel-in-progress: false
+
+jobs:
+  sync:
+    name: central-policy-sync
+    # The repo's CI_RUNNER variable wins when set (a fleet/ARC label); otherwise
+    # GitHub-hosted ubuntu-latest. The literal `intelmedica-website` label had NO
+    # listener (31 scheduled runs, 31 cancelled, 0 successes, measured
+    # 2026-11-25), so the job never started and the mirror never landed. A
+    # hosted fallback is HONEST, not silent: the step below emits a loud
+    # ::warning:: naming that the PAT left the fleet, so nobody reads a green run
+    # as "it ran on our runner". Set the CI_RUNNER repository variable to move
+    # this job onto a fleet runner with no workflow change.
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - name: Announce where this job actually ran
+        env:
+          CI_RUNNER_VAR: ${{ vars.CI_RUNNER }}
+        run: |
+          if [ -n "${CI_RUNNER_VAR:-}" ]; then
+            echo "central-policy-sync: running on the repo runner label '${CI_RUNNER_VAR}'."
+          else
+            echo "::warning::central-policy-sync ran on a GitHub-HOSTED runner (ubuntu-latest), NOT on a local/fleet runner: the CI_RUNNER repository variable is unset. The read-only PAT for gitjfmd/central-command therefore left the fleet for this run. Set the CI_RUNNER repo variable to move this job onto a fleet runner."
+          fi
+
+      - name: Check out this repo's default branch
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.repository.default_branch }}
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Base the mirror on the default branch
+        id: base
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MIRROR_BRANCH: "policy-sync/central-command"
+          DEF_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          # The sync commit's parent must be the default branch AS IT IS AT RUN
+          # TIME, never the previous mirror commit. Stacking the sync commit on
+          # the mirror tip made the merge-base with the default branch go stale,
+          # and the mirror PR then reported vintage conflicts against content
+          # earlier merged PRs had already landed (measured:
+          # https://github.com/gitjfmd/K8-main-boss/pull/2589 conflicting on the
+          # policy mirror files while the mirror side was simply ahead). The
+          # mirror branch is rebuilt here as exactly one commit ahead of the
+          # current default branch and force-pushed, so it never accumulates a
+          # stack. The commit step skips that push when the branch already holds
+          # this state, so the branch still moves only when the content or the
+          # base moves and the hourly re-push loop stays closed.
+          # GITHUB_TOKEN travels in an auth header, never in the remote URL:
+          # checkout runs with persist-credentials: false, so the fetch needs
+          # its own header.
+          AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          git -c http.extraheader="$AUTH" fetch --no-tags origin \
+            "+refs/heads/${DEF_BRANCH}:refs/remotes/origin/${DEF_BRANCH}"
+          git checkout -B "${DEF_BRANCH}" "refs/remotes/origin/${DEF_BRANCH}"
+          echo "based the mirror on ${DEF_BRANCH} at $(git rev-parse HEAD)"
+          # The mirror tip is fetched for the skip check in the commit step
+          # only; it is never built on. Tolerate a missing branch: the first
+          # run has no mirror branch yet.
+          git -c http.extraheader="$AUTH" fetch --no-tags origin \
+            "+refs/heads/${MIRROR_BRANCH}:refs/remotes/origin/mirror" \
+            || echo "no ${MIRROR_BRANCH} branch yet"
+
+      - name: Pull central-command policies-procedures at an immutable dev SHA
+        id: pull
+        env:
+          CENTRAL_COMMAND_READ_PAT: ${{ secrets.CENTRAL_COMMAND_READ_PAT }}
+        run: |
+          set -euo pipefail
+          test -n "${CENTRAL_COMMAND_READ_PAT:-}" || { echo "CENTRAL_COMMAND_READ_PAT secret is not set"; exit 1; }
+          # PAT travels in an auth header, never in the remote URL: git prints
+          # the URL on failure and would print the token with it.
+          AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$CENTRAL_COMMAND_READ_PAT" | base64 | tr -d '\n')"
+          SRC="https://github.com/gitjfmd/central-command.git"
+          # Immutable-SHA rule: resolve dev first, then fetch THAT sha, so a
+          # mid-pull ref move cannot produce a torn tree.
+          SHA="$(git -c http.extraheader="$AUTH" ls-remote "$SRC" refs/heads/dev | cut -f1)"
+          test -n "$SHA" || { echo "could not resolve central-command dev"; exit 1; }
+          git -c http.extraheader="$AUTH" fetch --no-tags "$SRC" "$SHA"
+          rm -rf central-command/policies-procedures
+          mkdir -p central-command
+          git archive FETCH_HEAD policies-procedures | tar -x -C central-command
+          echo "sha=$SHA" >> "$GITHUB_OUTPUT"
+          echo "pulled central-command dev $SHA into central-command/policies-procedures/"
+
+      - name: Commit the mirror when content differs
+        id: commit
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          SHA: ${{ steps.pull.outputs.sha }}
+          DEF_BRANCH: ${{ github.event.repository.default_branch }}
+        run: |
+          set -euo pipefail
+          # -f: the mirror is policy DATA and must be byte-identical to upstream
+          # dev. Without -f, `git add` honours the repo's .gitignore and SILENTLY
+          # DROPS any upstream-tracked policy file whose name matches a local
+          # ignore rule (measured 2026-12-02: iScan's unanchored
+          # `CLAUDE.local.md` rule dropped 4 of 217 files). The skip guard below
+          # then saw a clean index, printed "is current; no commit" and the run
+          # went GREEN with an incomplete mirror.
+          git add -A -f central-command/policies-procedures
+          # Completeness gate: the mirror must equal upstream's tree at the same
+          # path, or the run FAILS. This is the invariant the mirror contract
+          # rests on ("the folder is a pull of central-command DEV's
+          # policies-procedures/ folder"), and it catches every way a file can go
+          # missing that the skip guard below would otherwise call "current": a
+          # gitignore rule, an export-ignore attribute, a stale checkout.
+          # Comparing path+blob-sha pairs catches a content drift too.
+          git ls-tree -r "FETCH_HEAD:policies-procedures" | awk '{print $4, $3}' | sort > /tmp/pp-upstream.lst
+          git ls-tree -r "$(git write-tree):central-command/policies-procedures" | awk '{print $4, $3}' | sort > /tmp/pp-mirror.lst
+          if ! diff -u /tmp/pp-upstream.lst /tmp/pp-mirror.lst; then
+            echo "mirror does not match central-command dev $SHA (see the diff above)" >&2
+            exit 1
+          fi
+          echo "mirror matches central-command dev $SHA"
+          if git diff --cached --quiet; then
+            echo "central-command/policies-procedures is current; no commit"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          # Scope: only the mirror is staged. Nothing else in the tree can ride
+          # along with the bot commit. (Restored: this refusal was dropped in
+          # the first cut of this branch.)
+          git diff --cached --name-only | grep -v '^central-command/' && { echo "::error::staged paths outside central-command/; refusing to commit"; exit 1; }
+          # The mirror branch must be exactly one commit ahead of the current
+          # base. Skip the commit when it already is: same parent, same policy
+          # content. Re-committing identical content would move the branch and
+          # re-queue the mirror PR's checks with no content change.
+          if git rev-parse -q --verify refs/remotes/origin/mirror >/dev/null \
+            && [ "$(git rev-parse refs/remotes/origin/mirror^)" = "$(git rev-parse HEAD)" ] \
+            && git diff --quiet refs/remotes/origin/mirror -- central-command/policies-procedures; then
+            echo "mirror branch already carries this content one commit ahead of the current base; no commit"
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BODY="provenance_record:"$'\n'"  recorded_at: $(date -u +%Y-%m-%dT%H:%M:%SZ)"$'\n'"  cli: github-actions"$'\n'"  workflow: central-policy-sync (run ${GITHUB_RUN_ID})"$'\n'"  source: gitjfmd/central-command dev @ ${SHA}"$'\n'"  target: central-command/policies-procedures"
+          git -c user.name="github-actions[bot]" -c user.email="41898282+github-actions[bot]@users.noreply.github.com" \
+            commit -m "chore(policy-sync): central-command policies-procedures ${SHA}" -m "$BODY"
+          # Dedicated mirror branch with a stable name, so one long-lived pull
+          # request is reused. Force-updated on purpose: it is a mirror, never a
+          # hand-edited branch, so the branch must always equal the mirror and
+          # re-runs stay idempotent.
+          MIRROR_BRANCH="policy-sync/central-command"
+          echo "mirror_branch=${MIRROR_BRANCH}" >> "$GITHUB_OUTPUT"
+          echo "changed=true" >> "$GITHUB_OUTPUT"
+
+      - name: Push the mirror branch
+        id: push
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          MIRROR_BRANCH: ${{ steps.commit.outputs.mirror_branch }}
+        run: |
+          set -euo pipefail
+          # GITHUB_TOKEN travels in an auth header, never in the remote URL.
+          AUTH="AUTHORIZATION: basic $(printf 'x-access-token:%s' "$GITHUB_TOKEN" | base64 | tr -d '\n')"
+          # --force-with-lease, NOT --force: the mirror branch is force-updated
+          # on purpose (it is a mirror, never hand-edited, so re-runs stay
+          # idempotent), but the lease still refuses to clobber a branch that
+          # somebody else moved since the last fetch. The lease needs the
+          # remote-tracking ref to exist, so fetch it explicitly; the first run
+          # has no mirror branch yet and that fetch legitimately fails.
+          if git -c http.extraheader="$AUTH" fetch --no-tags origin \
+            "refs/heads/${MIRROR_BRANCH}:refs/remotes/origin/${MIRROR_BRANCH}"; then
+            LEASE="--force-with-lease=refs/heads/${MIRROR_BRANCH}:$(git rev-parse "refs/remotes/origin/${MIRROR_BRANCH}")"
+          else
+            # No remote branch yet: create it. An explicit expect value of the
+            # null oid means "only if it still does not exist", so a racing run
+            # cannot be clobbered.
+            LEASE="--force-with-lease=refs/heads/${MIRROR_BRANCH}:0000000000000000000000000000000000000000"
+          fi
+          # NEVER the default branch: the mirror branch is the only push target.
+          # The lease variable must word-split into its own git argument: it
+          # carries the ref and the expected sha as two space-separated words.
+          # shellcheck disable=SC2086
+          git -c http.extraheader="$AUTH" push \
+            "https://github.com/${GITHUB_REPOSITORY}.git" \
+            ${LEASE} "HEAD:refs/heads/${MIRROR_BRANCH}"
+          echo "pushed mirror branch ${MIRROR_BRANCH}"
+
+      - name: Open the mirror pull request
+        id: pr
+        if: steps.commit.outputs.changed == 'true'
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          # gh reads GH_TOKEN first, then GITHUB_TOKEN; naming it explicitly
+          # keeps the gh CLI's auth independent of that fallback order.
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          GH_REPO: ${{ github.repository }}
+          MIRROR_BRANCH: ${{ steps.commit.outputs.mirror_branch }}
+          DEF_BRANCH: ${{ github.event.repository.default_branch }}
+          SHA: ${{ steps.pull.outputs.sha }}
+        run: |
+          set -euo pipefail
+          # The stamp fields are FLUSH LEFT and hyphenated: the repo's
+          # check-pr-stamp.sh anchors on ^cli:, ^session-id:, ^datetime:,
+          # ^message:, ^branch: and requires `problems:`/`agents:` bullets at
+          # exactly two spaces. session-id must match UUID or the compact
+          # <TS>-<short> form, so a bare run id would fail the gate.
+          #
+          # The body is built with printf, NOT a heredoc: a heredoc inside this
+          # indented YAML `run: |` block indents every line of the body, and
+          # an indented `cli:` never matches the gate's ^cli: anchor. That
+          # indentation is what failed PR #37's stamp check (measured: run
+          # 46116735985, all seven fields reported MISS). printf emits the
+          # lines flush left regardless of the script's indentation.
+          BODY_FILE="$(mktemp)"
+          {
+            # printf format strings: \n and %s are literal to printf, so the
+            # single quotes are correct here (SC2016 is a false positive).
+            # shellcheck disable=SC2016
+            printf 'Mirror update: central-command/policies-procedures at dev %s\n\n' "$SHA"
+            # shellcheck disable=SC2016
+            printf 'The hourly central-policy-sync job refreshed the policy mirror. It lands\n'
+            # shellcheck disable=SC2016
+            printf 'on a dedicated mirror branch and merges through a pull request; it never\n'
+            # shellcheck disable=SC2016
+            printf 'pushes to the protected default branch.\n\n'
+            # shellcheck disable=SC2016
+            printf '**CEO review and merge are required.** This job never pushes to the\n'
+            # shellcheck disable=SC2016
+            printf 'default branch and never enables auto-merge; the branch `%s` is refreshed\n' "$MIRROR_BRANCH"
+            # shellcheck disable=SC2016
+            printf 'by the next scheduled run.\n\n'
+            # shellcheck disable=SC2016
+            printf 'cli: github-actions\n'
+            # shellcheck disable=SC2016
+            printf 'session-id: %s-%s\n' "$(date -u +%Y%m%dT%H%M%S)" "$GITHUB_RUN_ID"
+            # shellcheck disable=SC2016
+            printf 'session-name: central-policy-sync\n'
+            # shellcheck disable=SC2016
+            printf 'datetime: %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+            # shellcheck disable=SC2016
+            printf 'message: "hourly mirror of central-command/policies-procedures; opens a pull request for CEO review and merge"\n'
+            # shellcheck disable=SC2016
+            printf 'problems:\n'
+            # shellcheck disable=SC2016
+            printf '  - the mirror push to the protected default branch was rejected (GH006); this opens a PR for CEO review instead\n'
+            # shellcheck disable=SC2016
+            printf 'branch: %s\n' "$MIRROR_BRANCH"
+            # shellcheck disable=SC2016
+            printf 'agents: none\n'
+          } > "$BODY_FILE"
+          # Reuse an open PR for this head branch if one exists (the hourly run
+          # must not fail with "a pull request already exists"); else open one.
+          PR_NUMBER="$(gh pr list --repo "${GH_REPO}" --head "${MIRROR_BRANCH}" \
+            --base "${DEF_BRANCH}" --state open --json number --jq '.[0].number // empty')"
+          if [ -n "$PR_NUMBER" ]; then
+            echo "reusing pull request #${PR_NUMBER} for ${MIRROR_BRANCH}"
+            gh pr edit "$PR_NUMBER" --repo "${GH_REPO}" --body-file "$BODY_FILE" >/dev/null
+          else
+            gh pr create --repo "${GH_REPO}" \
+              --base "${DEF_BRANCH}" --head "${MIRROR_BRANCH}" \
+              --title "chore(policy-sync): central-command policies-procedures ${SHA}" \
+              --body-file "$BODY_FILE"
+            PR_NUMBER="$(gh pr list --repo "${GH_REPO}" --head "${MIRROR_BRANCH}" \
+              --base "${DEF_BRANCH}" --state open --json number --jq '.[0].number // empty')"
+            test -n "$PR_NUMBER" || { echo "could not determine the pull request number"; exit 1; }
+            echo "opened pull request #${PR_NUMBER} for ${MIRROR_BRANCH}"
+          fi
+          rm -f "$BODY_FILE"
+          echo "pr_number=${PR_NUMBER}" >> "$GITHUB_OUTPUT"
+
+      # NOTE: there is deliberately NO auto-merge step. The mirror carries
+      # policy DATA and the merge decision stays with the CEO: this job opens
+      # or refreshes the pull request and stops there. The PR body says so
+      # explicitly, so a reader of the queue knows a human still owes the
+      # merge.
