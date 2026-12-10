@@ -1,0 +1,64 @@
+name: PR checks
+
+# Ported from IntelMedica/rn-scribe-website 2026-12-09. The reference's
+# `build` job (bun/OpenNext) is omitted: this monorepo has no single build
+# entry point; tests live under tests/. ponytail: one build gate per repo.
+
+on:
+  # Same reason as ci.yml: no `branches:` filter, so a PR that bases its head
+  # on another feature branch still gets these checks. `edited` re-runs them
+  # when the base changes, because the scanned range is base..head.
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  secret-scan:
+    name: Secret scan (gitleaks)
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    permissions:
+      contents: read
+      pull-requests: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # Full history: the PR scan resolves base..head from it.
+          fetch-depth: 0
+      # Was gitleaks/gitleaks-action@v2, which requires a PAID licence key for
+      # organisation-owned repositories: measured 2026-11-23 on
+      # IntelMedica/intelmedica-website, run 45101747121 — "[IntelMedica] is an
+      # organization. License key is required." It failed BEFORE scanning, so
+      # this required check was red on every PR. This repo joins the same org,
+      # so the CLI path is the one that keeps working after the transfer. The
+      # CLI does the same scan with no licence. See scripts/install-gitleaks.sh.
+      - name: Install gitleaks (pinned, checksum-verified)
+        run: bash scripts/install-gitleaks.sh
+      # This workflow runs on pull_request only, so the range is the commits
+      # the PR introduces (SECRET-SCANNING.md §2.3).
+      - name: Scan the commits this PR introduces
+        env:
+          GITLEAKS_RANGE: ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}
+        run: bash scripts/scan-secrets.sh "$GITLEAKS_RANGE"
+
+  gitignore-audit:
+    name: gitignore audit
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    steps:
+      - uses: actions/checkout@v4
+      - name: Verify sensitive paths are ignored
+        run: |
+          set -euo pipefail
+          required=(.env .env.local .internal/ .wrangler/ node_modules/)
+          for path in "${required[@]}"; do
+            if ! git check-ignore -q "$path" 2>/dev/null; then
+              if ! grep -qE "^${path//./\\.}" .gitignore; then
+                echo "MISSING from .gitignore: $path"
+                exit 1
+              fi
+            fi
+          done
+          echo "All required gitignore entries present."
+

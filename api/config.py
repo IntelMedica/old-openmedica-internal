@@ -6,7 +6,7 @@ class Settings(BaseSettings):
     app_name: str = "OpenMedica API"
     app_version: str = "1.0.0"
 
-    postgres_dsn: str = "postgresql://postgres:postgres@100.120.120.20:5432/openmedica"
+    postgres_dsn: str = ""  # POSTGRES_DSN env or .env — never a literal credential
     qdrant_url: str = "http://100.120.120.20:6333"
     surrealdb_url: str = "http://100.120.120.20:8000"
     surrealdb_user: str = "root"

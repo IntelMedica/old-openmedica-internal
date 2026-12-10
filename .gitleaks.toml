@@ -1,0 +1,19 @@
+# Gitleaks configuration — default ruleset plus database-credential coverage.
+# GitGuardian flagged committed database creds on 2026-12-09; gitleaks' default
+# ruleset has no connection-string rule (it scanned clean while the DSN below
+# sat in api/config.py), so this repo carries its own two rules.
+
+[extend]
+useDefault = true
+
+[[rules]]
+id = "db-connection-string"
+description = "Database connection string with embedded credentials"
+regex = '''(?i)(?:postgres(?:ql)?|mysql|mongodb(?:\+srv)?|redis|rediss|mssql|amqp)://[^\s"'<>:]+:[^\s"'<>@]+@'''
+keywords = ["://"]
+
+[[rules]]
+id = "db-password-assignment"
+description = "Hardcoded database password assignment (literal value; ${...} interpolations are not literals)"
+regex = '''(?i)(?:password|passwd|pwd)\s*[=:]\s*["'][^"'{}$]{6,}["']'''
+keywords = ["password", "passwd", "pwd"]

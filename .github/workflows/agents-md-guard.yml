@@ -1,0 +1,120 @@
+name: agents-md-guard
+
+# AGENTS.md at the repo root is the only hand-edited agent rules file; QWEN.md,
+# WARP.md, .clinerules/00-central-command-rules.md, .github/copilot-instructions.md
+# (and GEMINI.md when present) are byte copies, and CLAUDE.md is the stub
+# "@AGENTS.md" unless .agents-md-guard-exceptions lists it. Only a branch named
+# agents-md-update-* may change them or the guard's own control files (CEO 2026-11-18).
+# Logic and cases: scripts/agents-md-guard.sh, executed from the protected base ref.
+#
+# The CEO decided (2026-11-18) this check is REQUIRED in branch protection, so there is
+# deliberately no `paths:` filter: a required check that a paths filter skips never
+# reports and blocks the PR.
+
+on:
+  # `edited` re-runs this gate when a PR's base changes: the gate diffs
+  # base...HEAD, so a new base means a different set of changed files to
+  # classify. Without it a base retarget keeps a stale verdict.
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+
+permissions:
+  contents: read
+
+jobs:
+  agents-md-guard:
+    name: agents-md-guard
+    # The repo's CI_RUNNER variable wins when set: that is the local/fleet ARC
+    # label, so the CEO's intent ("use our local runners, not the GitHub runners")
+    # is honoured as soon as the scale set exists (issue #24).
+    #
+    # It previously read a HARDCODED `intelmedica-website` with no fallback, so a
+    # missing scale set meant the job queued 24h and was cancelled. Measured
+    # 2026-11-25: 6 consecutive runs 2026-11-19 -> 2026-11-23, all
+    # `completed/cancelled`, 0 successes. This is a REQUIRED branch-protection
+    # context on main, so an unsatisfiable label blocked every PR that touched an
+    # agent file -- the guard could never report and therefore never blocked
+    # either, which is the one outcome worse than a red check.
+    #
+    # The hosted fallback is HONEST, not silent: the step below emits a loud
+    # ::warning:: naming that the check did NOT run on a local runner, so nobody
+    # reads a green run as "it ran on our runner". Set the CI_RUNNER repository
+    # variable to move this job onto a fleet runner with no workflow change.
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    env:
+      BASE_REF: ${{ github.base_ref }}
+      BASE_SHA: ${{ github.event.pull_request.base.sha }}
+      ORIGIN_REPO: ${{ github.repository }}
+      PR_HEAD_REPO: ${{ github.event.pull_request.head.repo.full_name }}
+      PR_HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+      PR_ACTOR: ${{ github.actor }}
+      AGENTS_MD_AUTHORIZED_ACTORS: ${{ vars.AGENTS_MD_AUTHORIZED_ACTORS }}
+    steps:
+      - name: Announce where this job actually ran
+        env:
+          CI_RUNNER_VAR: ${{ vars.CI_RUNNER }}
+        run: |
+          if [ -n "${CI_RUNNER_VAR:-}" ]; then
+            echo "agents-md-guard: running on the repo runner label '${CI_RUNNER_VAR}'."
+          else
+            echo "::warning::agents-md-guard ran on a GitHub-HOSTED runner (ubuntu-latest), NOT on a local/fleet runner: the CI_RUNNER repository variable is unset. This check therefore did not exercise the repo's own runner. Set the CI_RUNNER repo variable to move it onto a fleet runner."
+          fi
+
+      # A fork PR must FAIL this required job, never skip it: a skipped required
+      # check reads as success and would run untrusted code locally on the ARC
+      # runner. Refuse before actions/checkout so nothing is checked out.
+      - name: refuse fork pull requests before checkout
+        run: |
+          if [ "$PR_HEAD_REPO" != "$ORIGIN_REPO" ]; then
+            echo "agents-md-guard: FAIL fork pull request ($PR_HEAD_REPO != $ORIGIN_REPO); fail closed before checkout"
+            exit 1
+          fi
+
+      - name: require the actor allowlist
+        run: |
+          if [ -z "$AGENTS_MD_AUTHORIZED_ACTORS" ]; then
+            echo "agents-md-guard: FAIL AGENTS_MD_AUTHORIZED_ACTORS is unset or empty; unset or empty denies all actors"
+            exit 1
+          fi
+
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.event.pull_request.head.sha }}
+          fetch-depth: 0   # branch-gate diffs <base>...HEAD, which needs the merge base
+          persist-credentials: false
+
+      - name: verify checked-out head
+        run: |
+          head_sha="$(git rev-parse HEAD)"
+          if [ "$head_sha" != "$PR_HEAD_SHA" ]; then
+            echo "::error::checked-out HEAD $head_sha does not match PR head $PR_HEAD_SHA"
+            exit 1
+          fi
+
+      - name: extract the guard from the event base commit
+        env:
+          GITHUB_TOKEN: ${{ github.token }}
+        run: |
+          if [ -z "$BASE_SHA" ]; then
+            echo "::error::BASE_SHA is unset"
+            exit 1
+          fi
+          git -c credential.helper= \
+            -c 'credential.helper=!f() { echo username=x-access-token; echo password="$GITHUB_TOKEN"; }; f' \
+            fetch --no-tags origin "$BASE_SHA"
+          if ! git cat-file -e "$BASE_SHA:scripts/agents-md-guard.sh" 2>/dev/null; then
+            echo "::error::base commit $BASE_SHA lacks scripts/agents-md-guard.sh. Merge a guard-only bootstrap PR to $BASE_REF with that file byte-identical to central-command origin/dev, then rerun this check."
+            exit 1
+          fi
+          git show "$BASE_SHA:scripts/agents-md-guard.sh" > "$RUNNER_TEMP/agents-md-guard.sh"
+          chmod +x "$RUNNER_TEMP/agents-md-guard.sh"
+
+      - name: selftest
+        run: '"$RUNNER_TEMP/agents-md-guard.sh" selftest'
+
+      - name: copies match AGENTS.md, CLAUDE.md is the stub or excepted
+        run: '"$RUNNER_TEMP/agents-md-guard.sh" check --canary'
+
+      - name: only agents-md-update-* with trusted provenance may change protected files
+        run: '"$RUNNER_TEMP/agents-md-guard.sh" branch-gate "$BASE_SHA"'

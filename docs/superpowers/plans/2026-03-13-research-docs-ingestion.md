@@ -131,7 +131,7 @@ pytest>=8.0
 ```bash
 # /home/jfmd/.jfmd/projects/INTELMEDICA-COMP/scripts/research-ingestion/.env.example
 # Postgres (Supabase pooler)
-PG_DSN=postgresql://postgres.supabase-dev:YOUR_PASSWORD@100.120.120.20:11543/postgres
+PG_DSN=postgresql://postgres.supabase-dev:<YOUR_PASSWORD>@100.120.120.20:11543/postgres
 
 # Qdrant
 QDRANT_URL=http://100.120.120.20:31335
@@ -547,7 +547,7 @@ import os
 import pytest
 import psycopg
 
-PG_DSN = os.getenv("PG_DSN", "postgresql://postgres.supabase-dev:password@100.120.120.20:11543/postgres")
+PG_DSN = os.getenv("PG_DSN", "postgresql://postgres.supabase-dev:<YOUR_PASSWORD>@100.120.120.20:11543/postgres")
 
 
 @pytest.fixture

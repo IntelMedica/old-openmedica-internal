@@ -1,0 +1,70 @@
+name: CI
+
+# Server-side secret scan + lightweight gates for gitjfmd repos.
+# Branch protection (main or dev) requires the `Gitleaks — detect secrets`
+# check from this workflow. Central-command source-of-truth lives in
+# policies-procedures/compliance/policies/SECRET-SCANNING.md.
+
+on:
+  # No `branches:` filter on pull_request: a stacked PR bases its head on
+  # another feature branch, and a filtered trigger skips it entirely, so its
+  # required check never reports and the PR cannot merge. `edited` is listed
+  # so changing a PR's base re-runs the scan - the scan's range is base..head,
+  # so a new base means a new range that must be scanned again.
+  pull_request:
+    types: [opened, edited, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main, dev, master]
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'push' || github.event.action == 'synchronize' }}
+
+permissions:
+  contents: read
+  pull-requests: read
+
+jobs:
+  gitleaks:
+    name: Gitleaks — detect secrets
+    runs-on: ${{ vars.CI_RUNNER || 'ubuntu-latest' }}
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # Full history: the PR scan resolves base..head from it, and the push
+          # scan walks every commit reachable from the pushed ref.
+          fetch-depth: 0
+
+      # Was gitleaks/gitleaks-action@v3, a Docker action that requires a PAID
+      # licence key for organisation-owned repositories. Measured 2026-11-23 on
+      # IntelMedica/intelmedica-website, run 45101747121, job "Gitleaks —
+      # detect secrets":
+      #
+      #   [IntelMedica] is an organization. License key is required.
+      #   ##[error]🛑 missing gitleaks license.
+      #
+      # The action failed BEFORE it scanned anything, so this required check was
+      # red on every PR and every push — a gate that never ran. The CLI does
+      # the same scan with no licence. What is lost: the action's PR summary
+      # comment. The gate is the job's exit status, which is unchanged.
+      - name: Install gitleaks (pinned, checksum-verified)
+        run: bash scripts/install-gitleaks.sh
+
+      # Event-aware range (SECRET-SCANNING.md §2.2 and §2.3):
+      #   pull_request -> the commits the PR introduces (base.sha..head.sha);
+      #   push        -> every commit reachable from the pushed ref.
+      # NOT before..after: on a branch's first push `before` is all-zeroes, and
+      # after a force-push it is not an ancestor of `after`, so that range
+      # either fails or skips commits.
+      - name: Scan the commits this PR introduces
+        if: github.event_name == 'pull_request'
+        env:
+          GITLEAKS_RANGE: ${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}
+        run: bash scripts/scan-secrets.sh "$GITLEAKS_RANGE"
+
+      - name: Scan the full history of the pushed ref
+        if: github.event_name == 'push'
+        env:
+          GITLEAKS_RANGE: ${{ github.sha }}
+        run: bash scripts/scan-secrets.sh "$GITLEAKS_RANGE"
